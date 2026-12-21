@@ -1,6 +1,6 @@
 import type { Frame } from "./signal.ts";
 
-export const windowSeconds = 18;
+export const windowSeconds = 30;
 export const minSeconds = 10;
 export const maxInterpolation = 0.35;
 const maxBreak = 0.8;

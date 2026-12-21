@@ -77,13 +77,22 @@ export function samplePatch(data: Uint8ClampedArray, size: number, p: Patch) {
   let total = 0,
     light = 0;
   const weights = new Float32Array(size * size);
+  const tile = new Uint8Array(size * size);
+  const cells = Array.from({ length: 6 }, () => ({
+    area: 0,
+    n: 0,
+    w: 0,
+    r: 0,
+    g: 0,
+    b: 0,
+  }));
   for (let row = 0; row < size; row++) {
     const y = row + 0.5 - p.y;
     for (let col = 0; col < size; col++) {
       const x = col + 0.5 - p.x;
-      const d =
-        ((x * p.cos + y * p.sin) / p.rx) ** 2 +
-        ((y * p.cos - x * p.sin) / p.ry) ** 2;
+      const u = (x * p.cos + y * p.sin) / p.rx,
+        v = (y * p.cos - x * p.sin) / p.ry;
+      const d = u * u + v * v;
       if (!(d < 1)) continue;
       const j = row * size + col,
         k = 4 * j,
@@ -92,6 +101,9 @@ export function samplePatch(data: Uint8ClampedArray, size: number, p: Patch) {
         b = data[k + 2];
       const l = 0.299 * r + 0.587 * g + 0.114 * b;
       total++;
+      // A 3 by 2 grid follows each ellipse in face coordinates.
+      tile[j] = Math.min(2, Math.floor(1.5 * (1 + u))) + (v >= 0 ? 3 : 0);
+      cells[tile[j]].area++;
       light += l;
       histogram[Math.round(l)]++;
       if (l >= 32 && Math.max(r, g, b) <= 249 && b <= 1.25 * r && g <= 1.2 * r)
@@ -114,6 +126,12 @@ export function samplePatch(data: Uint8ClampedArray, size: number, p: Patch) {
     const w =
       weights[j] * Math.max(0, 1 - ((l - median) / tolerance) ** 2) ** 2;
     if (!w) continue;
+    const c = cells[tile[j]];
+    c.n++;
+    c.w += w;
+    c.r += w * data[k];
+    c.g += w * data[k + 1];
+    c.b += w * data[k + 2];
     count++;
     weight += w;
     r += w * data[k];
@@ -124,7 +142,43 @@ export function samplePatch(data: Uint8ClampedArray, size: number, p: Patch) {
     count > 80 && count > 0.6 * total && weight > 0
       ? [r / weight, g / weight, b / weight]
       : null;
-  return { rgb, count, light: light / (total || 1) };
+  const tiles = cells.map((c) =>
+    rgb && c.n >= 12 && c.n >= 0.6 * c.area && c.w >= 6
+      ? [c.r / c.w, c.g / c.w, c.b / c.w]
+      : null,
+  );
+  return { rgb, tiles, count, light: light / (total || 1) };
+}
+
+// Centering is a guide. Visibility, pose, exposure and motion determine use.
+export function assessFace(
+  x: number,
+  y: number,
+  height: number,
+  yaw: number,
+  roll: number,
+  pitch: number,
+  illumination: string,
+  motion: number,
+  usable: number,
+) {
+  const offCenter = Math.abs(x - 0.5) > 0.17 || Math.abs(y - 0.53) > 0.19;
+  const reason =
+    height < 0.37
+      ? "Move closer to the camera"
+      : height > 0.9
+        ? "Move slightly farther away"
+        : yaw > 0.14 || Math.abs(roll) > 0.24 || pitch < 0.43 || pitch > 0.74
+          ? "Look straight at the camera"
+          : usable < 2 && offCenter
+            ? "Move into view so both cheeks and forehead are visible"
+            : illumination ||
+              (motion > 0.16
+                ? "Keep your head still"
+                : usable < 2
+                  ? "Uncover your cheeks and forehead"
+                  : "");
+  return { offCenter, reason };
 }
 
 export function checkLighting(lights: number[], background: number) {

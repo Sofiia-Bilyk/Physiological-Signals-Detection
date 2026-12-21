@@ -1,4 +1,6 @@
 import { planWindow, maxInterpolation } from "./windows.ts";
+import { compensate, projections } from "./projections.ts";
+export const methods = ["POS", "CHROM", "GREEN", "LGI", "PCA", "ICA"];
 export type RGB = number[];
 export type Frame = {
   t: number;
@@ -12,8 +14,16 @@ export type Frame = {
   pixels?: number[];
   lighting?: string;
   background?: number;
+  tiles?: (RGB | null)[][];
+  offCenter?: boolean;
+  scale?: number;
 };
-export type Options = { mode: string; low: number; high: number };
+export type Options = {
+  mode: string;
+  low: number;
+  high: number;
+  correction?: boolean;
+};
 export const defaults = { mode: "Fusion", low: 42, high: 180 };
 type Factors = Record<string, number>;
 export const mean = (a: number[]) =>
@@ -140,13 +150,109 @@ function candidate(
   roi: number,
   opts: Options,
   noise: number[][],
+  components?: number[][],
 ) {
-  return { ...estimatePulse(project(rgb, mode), opts, noise), mode, roi };
+  const inputs = components ?? [project(rgb, mode)];
+  if (!inputs.length) inputs.push(rgb[0].map(() => 0));
+  const ranked = inputs
+    .map((raw) => estimatePulse(raw, opts, noise))
+    .sort(
+      (a, b) => Number(!!a.reason) - Number(!!b.reason) || b.score - a.score,
+    );
+  const chosen = ranked[0];
+  if (
+    !chosen.reason &&
+    ranked
+      .slice(1)
+      .some(
+        (other) =>
+          !other.reason &&
+          Math.abs(other.bpm - chosen.bpm) > 5 &&
+          other.score >= chosen.score * 0.9,
+      )
+  )
+    chosen.reason = "Competing components";
+  return { ...chosen, mode, roi };
+}
+// Compute patch reliability over a fixed window. Do not vary the mix from
+// frame to frame, which would create color steps when a patch disappears.
+function patchSeries(
+  good: Frame[],
+  roi: number,
+  grid: number[],
+  weights: number[],
+) {
+  const tiles: {
+    id: number;
+    channels: number[][];
+    chroma: number[];
+    coverage: number;
+  }[] = [];
+  for (let id = 0; id < 6; id++) {
+    const visible = good.filter((f) => f.tiles?.[roi]?.[id]);
+    if (
+      visible.length < 0.9 * good.length ||
+      visible[0].t - grid[0] > 0.3 ||
+      grid.at(-1)! - visible.at(-1)!.t > 0.12 ||
+      visible.some((f, i) => i > 0 && f.t - visible[i - 1].t > maxInterpolation)
+    )
+      continue;
+    const t = visible.map((f) => f.t);
+    const channels = [0, 1, 2].map((i) =>
+      interpolate(
+        t,
+        visible.map((f) => f.tiles![roi][id]![i]),
+        grid,
+      ),
+    );
+    const [r, g, b] = channels.map((c) => {
+      const m = mean(c);
+      return c.map((v) => v / (m || 1) - 1);
+    });
+    const chroma = filter(
+      filter(
+        g.map((v, i) => v - (r[i] + b[i]) * 0.5),
+        0.5,
+        true,
+      ),
+      3.6,
+      false,
+    );
+    tiles.push({
+      id,
+      channels,
+      chroma,
+      coverage: visible.length / good.length,
+    });
+  }
+  if (tiles.length < 3) return;
+  const typical = median(tiles.map((tile) => rms(tile.chroma)));
+  for (const tile of tiles) {
+    const neighbors = tiles.filter((v) => v !== tile);
+    const ref = grid.map((_, i) => median(neighbors.map((x) => x.chroma[i])));
+    const similarity = corr(tile.chroma, ref);
+    const variability = rms(tile.chroma);
+    if (variability < 1e-6 || variability > 4 * typical || similarity < -0.15)
+      continue;
+    weights[tile.id] =
+      tile.coverage *
+      (0.2 + 0.8 * clamp(similarity)) *
+      Math.min(1, typical / variability);
+  }
+  if (weights.filter((w) => w > 0).length < 3) return;
+  const total = weights.reduce((a, b) => a + b, 0);
+  return [0, 1, 2].map((c) =>
+    grid.map(
+      (_, i) =>
+        tiles.reduce((s, t) => s + t.channels[c][i] * weights[t.id], 0) / total,
+    ),
+  );
 }
 export function estimatePulse(
   raw: number[],
   opts = defaults,
   noise: number[][] = [],
+  neural = false,
 ) {
   const limit = 6 * median(raw.map(Math.abs));
   const filtered = filter(
@@ -193,7 +299,8 @@ export function estimatePulse(
       0.18 * clamp((snr + 4) / 12),
   );
   const reason =
-    amplitude < 0.00005 || amplitude > 0.04
+    !Number.isFinite(amplitude) ||
+    (neural ? amplitude < 1e-7 : amplitude < 0.00005 || amplitude > 0.04)
       ? "Amplitude out of range"
       : artifact
         ? "Periodic motion or lighting"
@@ -228,7 +335,16 @@ function analyzeSection(frames: Frame[], opts: Options, previous?: number) {
     1 - (frames.filter((f) => !f.reason).length * dt) / (span + dt),
   );
   const timing = clamp(1 - (sd(gaps) / dt) * 0.3);
-  const base = { fps, missing, time: end };
+  const patchWeights: number[][] = Array.from({ length: 3 }, () =>
+    Array(6).fill(0),
+  );
+  const base = {
+    fps,
+    missing,
+    time: end,
+    patchWeights,
+    comparisons: {} as Record<string, number | null>,
+  };
   const fail = (reason: string) => ({
     ...base,
     reason,
@@ -256,17 +372,24 @@ function analyzeSection(frames: Frame[], opts: Options, previous?: number) {
     valid.slice(1).some((f, i) => f.t - valid[i].t > maxInterpolation)
   )
     return fail("Tracking interrupted");
-  const series = (k: "x" | "y" | "light") =>
+  const series = (k: "x" | "y" | "light" | "background" | "scale") =>
     interpolate(
       valid.map((f) => f.t),
-      valid.map((f) => f[k]),
+      valid.map((f) => f[k] ?? 0),
       grid,
     );
   const light = series("light"),
     motion = mean(valid.map((f) => f.motion));
-  const noise = [series("x"), series("y"), light].map((x, i) =>
-    sd(x) > (i === 2 ? 1.2 : 0.0015) ? taper(norm(x)) : [],
-  );
+  const sources = [
+    series("x"),
+    series("y"),
+    series("scale"),
+    series("background"),
+    light,
+  ].map((x, i) => (sd(x) > (i >= 3 ? 1.2 : 0.0015) ? norm(x) : []));
+  const noise = sources.map((x) => (x.length ? taper(x) : []));
+  // Exclude facial luminance from regression: it can itself contain pulse.
+  const regressors = sources.slice(0, 4).filter((x) => x.length);
   const list: ReturnType<typeof candidate>[] = [];
   for (let roi = 0; roi < 3; roi++) {
     const good = valid.filter((f) => f.z[roi]);
@@ -277,18 +400,90 @@ function analyzeSection(frames: Frame[], opts: Options, previous?: number) {
       good.slice(1).some((f, i) => f.t - good[i].t > maxInterpolation)
     )
       continue;
-    const rgb = [0, 1, 2].map((c) =>
-      interpolate(
-        good.map((f) => f.t),
-        good.map((f) => f.z[roi]![c]),
-        grid,
-      ),
-    );
-    for (const mode of ["POS", "CHROM", "GREEN"])
-      list.push(candidate(rgb, mode, roi, opts, noise));
+    const samples = good.some((f) => f.tiles)
+      ? patchSeries(good, roi, grid, patchWeights[roi])
+      : [0, 1, 2].map((c) =>
+          interpolate(
+            good.map((f) => f.t),
+            good.map((f) => f.z[roi]![c]),
+            grid,
+          ),
+        );
+    if (!samples) continue;
+    const rgb =
+      opts.correction === false ? samples : compensate(samples, regressors);
+    const extra = projections(rgb);
+    for (const mode of methods)
+      list.push(
+        candidate(
+          rgb,
+          mode,
+          roi,
+          opts,
+          noise,
+          extra[mode as keyof typeof extra],
+        ),
+      );
   }
-  const auto = opts.mode === "Fusion";
-  const eligible = list.filter((c) => auto || opts.mode === c.mode);
+  for (const mode of methods)
+    base.comparisons[mode] = combine(
+      list,
+      base,
+      frames,
+      grid,
+      motion,
+      light,
+      timing,
+      mode,
+      undefined,
+      true,
+    ).hr;
+  return {
+    ...combine(
+      list,
+      base,
+      frames,
+      grid,
+      motion,
+      light,
+      timing,
+      opts.mode,
+      previous,
+    ),
+    comparisons: base.comparisons,
+  };
+}
+function combine(
+  list: ReturnType<typeof candidate>[],
+  base: {
+    fps: number;
+    missing: number;
+    time: number;
+    patchWeights: number[][];
+  },
+  frames: Frame[],
+  grid: number[],
+  motion: number,
+  light: number[],
+  timing: number,
+  mode: string,
+  previous?: number,
+  summary = false,
+) {
+  const { time: end, missing } = base;
+  const fail = (reason: string) => ({
+    ...base,
+    hr: null,
+    sqi: null,
+    trace: [] as number[],
+    reason,
+    selected: "",
+    selectedRoi: -1,
+    factors: {} as Factors,
+    start: end,
+  });
+  const auto = mode === "Fusion";
+  const eligible = list.filter((c) => auto || mode === c.mode);
   const ok = eligible.filter((c) => !c.reason);
   const weight = (xs: typeof list) => xs.reduce((s, c) => s + c.score ** 2, 0);
   const groups = ok
@@ -315,7 +510,8 @@ function analyzeSection(frames: Frame[], opts: Options, previous?: number) {
     agreement:
       0.65 +
       (0.15 * regions) / 3 +
-      0.1 * (auto ? methods / 3 : 1) +
+      // Correlated projections must not push the multiplier above one.
+      0.1 * (auto ? Math.min(1, methods / 3) : 1) +
       (0.1 * weight(group)) / weight(ok),
     timing,
     coverage: 1 - missing,
@@ -327,7 +523,9 @@ function analyzeSection(frames: Frame[], opts: Options, previous?: number) {
   const reason =
     regions < 2
       ? "Regions disagree"
-      : auto && methods < 2
+      : auto &&
+          (methods < 2 ||
+            !group.some((c) => ["POS", "CHROM", "LGI"].includes(c.mode)))
         ? "Algorithms disagree"
         : weight(group) < 0.6 * weight(ok)
           ? "Competing pulse rates"
@@ -336,6 +534,7 @@ function analyzeSection(frames: Frame[], opts: Options, previous?: number) {
             : sqi < 55
               ? "Weak pulse signal"
               : "";
+  if (summary) return { ...fail(reason), list, hr: reason ? null : hr };
   const waves = group.map((c) => {
     const sign = corr(c.filtered, best.filtered) < 0 ? -1 : 1;
     return norm(c.filtered).map((x) => x * sign * c.score ** 2);
@@ -371,7 +570,11 @@ function analyzeSection(frames: Frame[], opts: Options, previous?: number) {
     start: grid[15] + trim / rate,
   };
 }
-export function analyze(input: Frame[], opts = defaults, previous?: number) {
+export function analyze(
+  input: Frame[],
+  opts: Options = defaults,
+  previous?: number,
+) {
   const plan = planWindow(input);
   const last = input.at(-1);
   const info = {
@@ -398,12 +601,15 @@ export function analyze(input: Frame[], opts = defaults, previous?: number) {
       missing: span ? clamp(1 - plan.seconds / span) : 1,
       selected: "",
       selectedRoi: -1,
+      patchWeights: [] as number[][],
+      comparisons: {} as Record<string, number | null>,
       factors: {} as Factors,
       trace: [] as number[],
       list: [] as ReturnType<typeof candidate>[],
     };
   }
   const now = analyzeSection(section, opts, previous);
+  if (plan.recovery) now.comparisons = {};
   if (!plan.recovery || !now.hr) return { ...now, ...info };
   const before = analyzeSection(plan.prior, opts);
   const span = last.t - plan.prior[0].t;

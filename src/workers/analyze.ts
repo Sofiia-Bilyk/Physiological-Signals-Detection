@@ -1,7 +1,8 @@
-import { analyze, type Frame, type Options } from "../engine/signal";
+import type { Frame, Options } from "../engine/signal";
+import { rolling, RateTracker } from "../engine/rolling";
 import { secondary, type Point } from "../engine/secondary";
-let points: Point[] = [],
-  prev: number | undefined;
+let points: Point[] = [];
+const tracker = new RateTracker();
 self.onmessage = ({
   data,
 }: {
@@ -9,11 +10,10 @@ self.onmessage = ({
 }) => {
   if (data.clear) {
     points = [];
-    prev = undefined;
+    tracker.reset();
     return;
   }
-  const r = analyze(data.frames, data.options, prev);
-  prev = r.hr ?? undefined;
+  const r = rolling(data.frames, data.options, tracker);
   const continuous =
     r.hr != null &&
     !r.recovery &&

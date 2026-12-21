@@ -1,4 +1,7 @@
-import { defaults, type Result, type Frame } from "./signal";
+import { defaults, methods, type Options, type Frame } from "./signal";
+import type { RollingResult } from "./rolling";
+import { ModelRunner } from "./modelRunner";
+import { hybridRate, type NeuralReadings } from "./neural";
 import { Tracker, loadTracker, type Overlay } from "./tracking";
 import { empty, type Point } from "./secondary";
 import {
@@ -8,28 +11,61 @@ import {
   maxInterpolation,
 } from "./windows";
 import { guidance, lowestFactor } from "./guidance";
-export type Reading = Result & typeof empty & { wave: Point[] };
+export type Reading = RollingResult &
+  typeof empty & {
+    wave: Point[];
+    classical?: number | null;
+    hybrid?: number | null;
+    models?: NeuralReadings;
+  };
 function record(
   t: number,
   r: Reading | undefined,
   reason: string,
-  mode: string,
+  options: Options,
   fps: number,
   dropped: number,
   frames: Frame[],
+  runner: ModelRunner,
+  strict: boolean,
 ) {
   const summary = summarizeFrames(frames);
   const frame = frames.at(-1);
   return {
     time_s: t,
     hr_bpm: r?.hr ?? null,
+    raw_bpm: r?.raw ?? null,
+    classical_bpm: r?.classical ?? null,
+    hybrid_bpm: r?.hybrid ?? null,
+    efficientphys_bpm: r?.models?.EfficientPhys?.hr ?? null,
+    tscan_bpm: r?.models?.TSCAN?.hr ?? null,
+    networks: runner.names.join(" + "),
+    neural_status: runner.status,
+    efficientphys_reason: r?.models?.EfficientPhys?.reason ?? "",
+    tscan_reason: r?.models?.TSCAN?.reason ?? "",
+    require_agreement: strict,
+    motion_regression: options.correction !== false,
+    low_bpm: options.low,
+    high_bpm: options.high,
+    ...Object.fromEntries(
+      methods.map((m) => [m + "_bpm", r?.comparisons[m] ?? null]),
+    ),
+    window_checks:
+      r?.windows
+        .map(
+          (w) => w.seconds.toFixed(1) + "s " + (w.hr?.toFixed(1) ?? w.reason),
+        )
+        .join(" | ") ?? "",
+    confirmed_30s: r?.confirmed ?? false,
+    off_center: frame?.offCenter ?? null,
+    patches_used: r?.patchWeights.flat().filter((w) => w > 0).length ?? 0,
     sqi: r?.sqi ?? null,
     interval_ms: r?.interval ?? null,
     prv_rmssd_ms: r?.rmssd ?? null,
     sdnn_ms: r?.sdnn ?? null,
     rr_br_min: r?.rr ?? null,
     regularity: r?.regularity ?? null,
-    mode,
+    mode: options.mode,
     leading: r?.selected || "",
     fps,
     dropped,
@@ -52,7 +88,11 @@ function record(
   };
 }
 export class PulseEngine {
-  options = { ...defaults };
+  options: Options = { ...defaults, correction: true };
+  runner = new ModelRunner();
+  requireAgreement = false;
+  captureInputs = false;
+  inputs: { generation: number; frame: Frame }[] = [];
   status = "Ready";
   stream?: MediaStream;
   model?: Awaited<ReturnType<typeof loadTracker>>;
@@ -139,6 +179,7 @@ export class PulseEngine {
       await this.connect(device, token);
       if (token !== this.generation) return;
       this.tracker = new Tracker();
+      void this.runner.start();
       this.status = "Live";
       this.guidance = "Center your face in the guide";
       this.worker = new Worker(
@@ -166,6 +207,25 @@ export class PulseEngine {
           this.append(r.time, "Interrupted or outdated window");
           return;
         }
+        r.classical = r.hr;
+        r.models = Object.fromEntries(
+          Object.entries(this.runner.results).filter(
+            ([, v]) => Math.abs(r.time - v.time) <= 0.85,
+          ),
+        );
+        r.hybrid = hybridRate(r.hr, r.time, this.runner.names, r.models!);
+        if (this.requireAgreement && r.hr && !r.hybrid) {
+          r.reason = this.runner.status.startsWith("Model unavailable")
+            ? "Model unavailable · check Settings"
+            : this.runner.status.startsWith("Inference too slow")
+              ? "Model too slow · select just one in Settings"
+              : "Waiting for neural agreement";
+          r.hr = null;
+          r.wave = [];
+          r.trace = [];
+          Object.assign(r, empty);
+          this.worker?.postMessage({ clear: true });
+        }
         this.current = r;
         this.append(r.time, r.reason, r);
         this.refresh();
@@ -178,6 +238,7 @@ export class PulseEngine {
           this.overlay = undefined;
           this.fps = 0;
           this.frames = [];
+          this.runner.clear();
           interruption = "Camera stalled";
           this.guidance = "Camera stalled. Check the connection.";
           if (this.elapsed - (this.rows.at(-1)?.time_s ?? 0) >= 1)
@@ -222,6 +283,7 @@ export class PulseEngine {
             frame.recoverable = undefined;
           }
           if (frame.reason) {
+            this.runner.clear();
             interruption = frame.reason;
             invalid = t;
             this.current = undefined;
@@ -231,6 +293,14 @@ export class PulseEngine {
             )
               this.guidance = "Checking camera conditions…";
           } else {
+            if (this.runner.names.length) {
+              try {
+                this.runner.sample(this.tracker!, overlay, t, this.options);
+              } catch {
+                this.runner.stop();
+                this.runner.status = "Model unavailable · capture failed";
+              }
+            }
             if (lastValid >= 0 && t - lastValid > maxInterpolation) {
               this.lastInterruption = {
                 t,
@@ -246,6 +316,10 @@ export class PulseEngine {
             interruption = "";
           }
           this.frames.push(frame);
+          // Explicitly opt in to numeric research data. Never retain images,
+          // neural crops or full facial landmark arrays in this log.
+          if (this.captureInputs && this.inputs.length < 36000)
+            this.inputs.push({ generation: token, frame });
           while (t - this.frames[0].t > windowSeconds) this.frames.shift();
           if (t - lastRun >= 0.99 && !busy) {
             lastRun = t;
@@ -300,10 +374,12 @@ export class PulseEngine {
       t,
       r,
       reason,
-      this.options.mode,
+      this.options,
       this.fps,
       this.dropped,
       this.frames.filter((f) => f.t <= t),
+      this.runner,
+      this.requireAgreement,
     );
     for (const p of r?.wave ?? [])
       if (p.t > (prev?.bvp_t_s.at(-1) ?? prev?.time_s ?? 0)) {
@@ -331,6 +407,7 @@ export class PulseEngine {
     this.stream = undefined;
     this.worker?.terminate();
     this.worker = undefined;
+    this.runner.stop();
     this.model?.close();
     this.model = undefined;
     this.frames = [];
@@ -352,10 +429,24 @@ export class PulseEngine {
   }
   reset() {
     this.rows = [];
+    this.inputs = [];
+    this.captureInputs = false;
     this.elapsed = this.dropped = 0;
     this.stop("Ready", "Allow camera access to begin");
   }
   exportData(format: string) {
+    if (format === "Replay")
+      return JSON.stringify({
+        version: 2,
+        inputs: this.inputs,
+        updates: this.rows.map((r) => r.time_s),
+        settings: this.rows.map((r) => ({
+          low: r.low_bpm,
+          high: r.high_bpm,
+          mode: r.mode,
+          correction: r.motion_regression,
+        })),
+      });
     if (format === "JSON") return JSON.stringify(this.rows, null, 2);
     const cell = (v: unknown) =>
       '"' +

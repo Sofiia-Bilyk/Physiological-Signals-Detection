@@ -41,6 +41,8 @@ export function guidance(frame: Frame, r?: Result) {
     case "Keep cheeks and forehead visible":
       return "Check for glare or shadows on both cheeks and forehead";
     case "Algorithms disagree":
+    case "Competing components":
+    case "Analysis windows disagree":
     case "Competing pulse rates":
     case "Competing peaks":
       return "Competing pulse patterns · Hold still under steady light";

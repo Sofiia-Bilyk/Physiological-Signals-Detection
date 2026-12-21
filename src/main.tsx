@@ -29,7 +29,9 @@ import {
 } from "lucide-react";
 import { PulseEngine } from "./engine/session";
 import { summarizeFrames } from "./engine/windows";
-import { validate, coverage } from "./validation";
+import { compareMethods, coverage } from "./validation";
+import { methods } from "./engine/signal";
+import { networks } from "./engine/neural";
 import "./style.css";
 
 const names = ["Forehead", "Left cheek", "Right cheek"];
@@ -132,7 +134,10 @@ function App() {
     [mesh, setMesh] = useState(false),
     [roi, setRoi] = useState(true),
     [resp, setResp] = useState(false),
-    [report, setReport] = useState<ReturnType<typeof validate> | string>("");
+    [offset, setOffset] = useState(0),
+    [report, setReport] = useState<ReturnType<typeof compareMethods> | string>(
+      "",
+    );
   async function cameras() {
     try {
       update(
@@ -197,6 +202,7 @@ function App() {
   }
   function reset() {
     e?.reset();
+    setOffset(0);
     setReport("");
     open("");
   }
@@ -208,7 +214,10 @@ function App() {
         type: format === "CSV" ? "text/csv" : "application/json",
       }),
     );
-    a.download = "PulseLab-" + Date.now() + "." + format.toLowerCase();
+    a.download =
+      "PulseLab-" +
+      Date.now() +
+      (format === "Replay" ? "-inputs.json" : "." + format.toLowerCase());
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     open("");
@@ -378,15 +387,47 @@ function App() {
                       />
                     ))}
                   {roi &&
-                    o.polys.map((p, i) => (
-                      <polygon
-                        key={i}
-                        points={p.join(" ")}
-                        fill={frame?.z[i] ? "#4ee5c344" : "#ed963544"}
-                        stroke={frame?.z[i] ? "#72ffdb" : "#ffb256"}
-                        strokeWidth=".002"
-                      />
-                    ))}
+                    o.polys.map((p, i) => {
+                      const x = (p[0][0] + p[16][0]) / 2,
+                        y = (p[0][1] + p[16][1]) / 2;
+                      return (
+                        <g key={i}>
+                          <polygon
+                            points={p.join(" ")}
+                            fill="none"
+                            stroke={frame?.z[i] ? "#72ffdb" : "#ffb256"}
+                            strokeWidth=".002"
+                          />
+                          <g
+                            transform={`matrix(${p[0][0] - x} ${p[0][1] - y} ${p[8][0] - x} ${p[8][1] - y} ${x} ${y})`}
+                          >
+                            <clipPath id={"region" + i}>
+                              <circle r="1" />
+                            </clipPath>
+                            <g clipPath={"url(#region" + i + ")"}>
+                              {frame?.tiles?.[i]?.map((tile, j) => {
+                                const usable =
+                                  tile &&
+                                  frame.z[i] &&
+                                  r?.patchWeights[i]?.[j] !== 0;
+                                return (
+                                  <rect
+                                    key={j}
+                                    x={-1 + ((j % 3) * 2) / 3}
+                                    y={j < 3 ? -1 : 0}
+                                    width={2 / 3}
+                                    height={1}
+                                    stroke="#ffffff88"
+                                    strokeWidth=".025"
+                                    fill={usable ? "#4ee5c344" : "#ed963566"}
+                                  />
+                                );
+                              })}
+                            </g>
+                          </g>
+                        </g>
+                      );
+                    })}
                 </svg>
               ) : (
                 <Guide />
@@ -394,7 +435,9 @@ function App() {
               <div className="tag">
                 <i className={live ? "good" : ""} />
                 {live
-                  ? "Live"
+                  ? frame?.offCenter && !issue
+                    ? "Live · Off-center"
+                    : "Live"
                   : busy
                     ? "Connecting"
                     : paused
@@ -693,6 +736,17 @@ function App() {
                     Download {f}
                   </button>
                 ))}
+                {e.inputs.length > 0 && (
+                  <>
+                    <p>
+                      Research inputs include sensitive numeric skin color and
+                      motion traces. Store privately. No video is included.
+                    </p>
+                    <button onClick={() => download("Replay")}>
+                      Download research inputs ({e.inputs.length} frames)
+                    </button>
+                  </>
+                )}
               </>
             )}
             {(panel === "Settings" || panel === "Research") && (
@@ -746,13 +800,42 @@ function App() {
                       render();
                     }}
                   >
-                    {["Fusion", "POS", "CHROM", "GREEN"].map((n) => (
+                    {["Fusion", ...methods].map((n) => (
                       <option key={n}>{n}</option>
                     ))}
                   </select>
                 </label>
                 {panel === "Settings" && (
                   <>
+                    <label>
+                      Adaptive motion and light correction
+                      <input
+                        type="checkbox"
+                        checked={e.options.correction}
+                        disabled={live}
+                        onChange={(ev) => {
+                          e.options.correction = ev.target.checked;
+                          render();
+                        }}
+                      />
+                    </label>
+                    <label>
+                      Keep numeric research inputs for replay
+                      <input
+                        type="checkbox"
+                        disabled={live || !!rows.length}
+                        checked={e.captureInputs}
+                        onChange={(ev) => {
+                          e.captureInputs = ev.target.checked;
+                          render();
+                        }}
+                      />
+                    </label>
+                    <p>
+                      Optional at the start of a session. Retains up to 36,000
+                      frames of patch color averages, timing and movement in
+                      memory until reset or reload. Export separately.
+                    </p>
                     <label>
                       Pulse range (bpm)
                       <span>
@@ -777,6 +860,84 @@ function App() {
                         ))}
                       </span>
                     </label>
+                    <section className="diagnostics">
+                      <h3>Neural comparison · experimental</h3>
+                      <p>
+                        Optional local analysis of short 72 × 72 face crops. No
+                        images are saved. Select models before starting. Use is
+                        subject to the{" "}
+                        <a
+                          href="https://github.com/ubicomplab/rPPG-Toolbox/blob/b7500b848f84ad7f86e277b4612563b69f4f88f9/LICENSE"
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          research license
+                        </a>
+                        .
+                      </p>
+                      {networks.map((name) => (
+                        <label key={name}>
+                          {name === "TSCAN" ? "TS-CAN" : name}
+                          <input
+                            aria-label={name}
+                            type="checkbox"
+                            disabled={live}
+                            checked={e.runner.names.includes(name)}
+                            onChange={(ev) => {
+                              e.runner.names = ev.target.checked
+                                ? [...e.runner.names, name]
+                                : e.runner.names.filter((n) => n !== name);
+                              if (!e.runner.names.length)
+                                e.requireAgreement = false;
+                              render();
+                            }}
+                          />
+                        </label>
+                      ))}
+                      {e.runner.names.length > 0 && (
+                        <>
+                          <p>
+                            {import.meta.env.DEV
+                              ? "The local server can load converted models from .qa/models."
+                              : "Choose the converted models below."}{" "}
+                            Use EfficientPhys.onnx or TSCAN.onnx.
+                          </p>
+                          <input
+                            type="file"
+                            aria-label="Local model files"
+                            multiple
+                            accept=".onnx"
+                            disabled={live}
+                            onChange={(ev) => {
+                              e.runner.localFiles = Array.from(
+                                ev.target.files ?? [],
+                              );
+                              render();
+                            }}
+                          />
+                          <p>
+                            {e.runner.localFiles.map((f) => f.name).join(", ")}
+                          </p>
+                          <label>
+                            Require neural agreement for displayed HR
+                            <input
+                              type="checkbox"
+                              disabled={live}
+                              checked={e.requireAgreement}
+                              onChange={(ev) => {
+                                e.requireAgreement = ev.target.checked;
+                                render();
+                              }}
+                            />
+                          </label>
+                          <p>
+                            Hybrid mode withholds HR unless every selected model
+                            agrees within 5 bpm. Otherwise models run for
+                            comparison only.
+                          </p>
+                        </>
+                      )}
+                    </section>
                     <p>
                       Pause to change range. Switching methods or cameras
                       restarts calibration. Pulse variability is derived from
@@ -815,7 +976,7 @@ function App() {
                           {interruption.reason} ({fmt(interruption.gap, 2)} s)
                         </p>
                       )}
-                      <p>Rejected frames in the last 18 s</p>
+                      <p>Rejected frames in the last 30 s</p>
                       {summary?.issues.length
                         ? summary.issues.map(([cause, n]) => (
                             <div key={cause} className="row">
@@ -837,6 +998,37 @@ function App() {
                           </strong>
                         </div>
                       ))}
+                      <p>
+                        Skin patches ·{" "}
+                        {frame?.offCenter ? "Off-center" : "Regional sampling"}{" "}
+                        · used / 6
+                      </p>
+                      {names.map((name, i) => (
+                        <div key={name} className="row">
+                          <span>{name}</span>
+                          <span>
+                            {r?.patchWeights[i]?.filter((v) => v > 0).length ??
+                              "—"}{" "}
+                            / 6
+                          </span>
+                        </div>
+                      ))}
+                      <p>Analysis windows · raw candidate before tracking</p>
+                      {r?.windows.map((v, i) => (
+                        <div className="row" key={i}>
+                          <span>{fmt(v.seconds, 1)} s</span>
+                          <strong>
+                            {v.hr ? fmt(v.hr, 1) + " bpm" : v.reason}
+                          </strong>
+                        </div>
+                      ))}
+                      {r?.raw != null && (
+                        <p>
+                          Raw {fmt(r.raw, 1)} bpm · Tracked{" "}
+                          {fmt(r.classical, 1)} bpm{" "}
+                          {r.confirmed ? " · 30 s confirmed" : ""}
+                        </p>
+                      )}
                       {r && Object.keys(r.factors).length > 0 && (
                         <>
                           <p>
@@ -871,6 +1063,38 @@ function App() {
                           </div>
                         ))}
                     </>
+                  )}
+                </section>
+                <section className="diagnostics">
+                  <h3>Same-window comparison</h3>
+                  <p>
+                    Independent method estimates in bpm · before temporal
+                    tracking
+                  </p>
+                  {methods.map((m) => (
+                    <div className="row" key={m}>
+                      <span>{m}</span>
+                      <strong>{fmt(r?.comparisons[m], 1)}</strong>
+                    </div>
+                  ))}
+                  <p>Neural comparison · {e.runner.status}</p>
+                  {e.runner.names.map((name) => {
+                    const n = r?.models?.[name];
+                    return (
+                      <div className="row" key={name}>
+                        <span>{name}</span>
+                        <strong>
+                          {n?.reason || fmt(n?.hr, 1)}
+                          {n ? " · " + fmt(n.latency) + " ms" : ""}
+                        </strong>
+                      </div>
+                    );
+                  })}
+                  {e.runner.names.length > 0 && (
+                    <div className="row">
+                      <span>Hybrid</span>
+                      <strong>{fmt(r?.hybrid, 1)}</strong>
+                    </div>
                   )}
                 </section>
                 <p>
@@ -962,16 +1186,32 @@ function App() {
                   Import a synchronized reference CSV with header{" "}
                   <code>time_s,hr_bpm</code>. Use elapsed session seconds
                   excluding pauses. Match once within ±0.5 s. Error is camera
-                  minus reference in bpm.
+                  minus reference in bpm. For the 10-minute benchmark, start
+                  both recordings together. Set a positive offset if the sensor
+                  started earlier.
                 </p>
+                <label>
+                  Sensor offset (s)
+                  <input
+                    type="number"
+                    step="0.1"
+                    defaultValue={offset}
+                    onChange={(ev) => {
+                      setOffset(Number(ev.target.value));
+                      setReport("");
+                    }}
+                  />
+                </label>
                 <input
                   type="file"
                   accept=".csv"
                   onChange={async (ev) => {
                     const file = ev.target.files?.[0];
+                    ev.target.value = "";
                     if (file)
                       try {
-                        setReport(validate(rows, await file.text()));
+                        const csv = await file.text();
+                        setReport(compareMethods(rows, csv, offset));
                       } catch (err) {
                         setReport(String(err));
                       }
@@ -979,13 +1219,50 @@ function App() {
                 />
                 {typeof report === "string" && report && <p>{report}</p>}
                 {Object.entries(
-                  typeof report === "string" ? coverage(rows) : report,
+                  typeof report === "string"
+                    ? coverage(rows)
+                    : (report.main ?? coverage(rows)),
                 ).map(([k, v]) => (
                   <label key={k}>
                     {k}
                     <strong>{fmt(v, 2)}</strong>
                   </label>
                 ))}
+                {typeof report !== "string" && (
+                  <>
+                    {!report.main && (
+                      <p>No matched primary readings within 0.5 s.</p>
+                    )}
+                    <h3>Paired comparison</h3>
+                    <p>
+                      MAE in bpm on timestamps shared by each method, the
+                      classical pipeline and the reference. Coverage includes
+                      all updates.
+                    </p>
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Method</th>
+                          <th>Valid %</th>
+                          <th>Pairs</th>
+                          <th>MAE</th>
+                          <th>Classical MAE</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {report.comparisons.map((c) => (
+                          <tr key={c.name}>
+                            <td>{c.name}</td>
+                            <td>{fmt(c.coverage, 1)}</td>
+                            <td>{c.matched}</td>
+                            <td>{fmt(c.mae, 2)}</td>
+                            <td>{fmt(c.baseline, 2)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </>
+                )}
                 <p>
                   Limits of agreement use bias ± 1.96 sample SD. Results
                   describe matched observations at import. Overlapping windows

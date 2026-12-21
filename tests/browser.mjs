@@ -1,6 +1,7 @@
 import { chromium } from "playwright";
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 mkdirSync(".qa", { recursive: true });
 import { preview } from "vite";
 const server = await preview({
@@ -73,6 +74,9 @@ try {
     asset,
   );
   assert.ok(Math.abs(result - 90) < 1);
+  await click("Settings");
+  await page.getByLabel("Keep numeric research inputs for replay").check();
+  await click("Close");
   await click("Start measurement");
   await page
     .getByText("Camera connected")
@@ -83,9 +87,9 @@ try {
     "0%",
   );
   await click("Developer");
-  await page.getByText("Rejected frames in the last 18 s").waitFor();
+  await page.getByText("Rejected frames in the last 30 s").waitFor();
   assert.ok(
-    (await page.locator(".diagnostics").innerText()).includes(
+    (await page.locator(".diagnostics").first().innerText()).includes(
       "Center your face",
     ),
   );
@@ -110,6 +114,27 @@ try {
     data.some(
       (r) => r.frame_issues.includes("Center your face") && r.longest_gap_s > 0,
     ),
+  );
+  await click("Export");
+  const replay = page.waitForEvent("download");
+  await page.getByText(/Download research inputs/).click();
+  const replayPath = await (await replay).path();
+  const log = JSON.parse(
+    (await import("node:fs")).readFileSync(replayPath, "utf8"),
+  );
+  assert.equal(log.settings.length, log.updates.length);
+  assert.equal(log.settings[0].mode, "Fusion");
+  const replayOutput = execFileSync(
+    process.execPath,
+    ["--experimental-strip-types", "tests/replay.mjs", replayPath],
+    { encoding: "utf8" },
+  );
+  assert.match(replayOutput, /'Valid %': 0/);
+  assert.ok(
+    log.inputs.length > 0 &&
+      log.inputs.every(
+        (x) => x.frame.reason && !x.frame.images && !x.frame.points,
+      ),
   );
   await click("Reset");
   await click("Erase session");

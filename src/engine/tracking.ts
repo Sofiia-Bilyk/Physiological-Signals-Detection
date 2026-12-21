@@ -10,6 +10,7 @@ import {
   samplePatch,
   motionSpeed,
   checkLighting,
+  assessFace,
   type Patch,
 } from "./regions";
 export async function loadTracker() {
@@ -64,7 +65,7 @@ export class Tracker {
     if (this.faces.length !== 1) {
       frame.reason = this.faces.length
         ? "Only one face in view, please"
-        : "Center your face in the guide";
+        : "No face detected · Center your face in the guide";
       if (this.faces.length > 1) frame.recoverable = false;
       this.patches = undefined;
       this.motion = 0;
@@ -87,6 +88,8 @@ export class Tracker {
     const pitch = (y - p[10].y) / height;
     const lights: number[] = [];
     frame.pixels = [];
+    frame.tiles = [];
+    frame.scale = width / w;
     for (const patch of this.patches ?? []) {
       overlay.polys.push(outline(patch, w, h));
       const radius = Math.ceil(Math.max(patch.rx, patch.ry)) + 1;
@@ -102,6 +105,7 @@ export class Tracker {
         top + size > h
       ) {
         frame.z.push(null);
+        frame.tiles.push(Array(6).fill(null));
         frame.pixels.push(0);
         lights.push(0);
         continue;
@@ -111,7 +115,10 @@ export class Tracker {
         size,
         { ...patch, x: patch.x - left, y: patch.y - top },
       );
-      frame.z.push(region.rgb);
+      frame.z.push(
+        region.tiles.filter(Boolean).length >= 3 ? region.rgb : null,
+      );
+      frame.tiles.push(region.tiles);
       frame.pixels.push(region.count);
       lights.push(region.light);
     }
@@ -129,24 +136,20 @@ export class Tracker {
     const illumination = checkLighting(lights, frame.background);
     frame.light = illumination.light;
     frame.lighting = illumination.lighting;
-    frame.reason =
-      height < 0.37
-        ? "Move closer to the camera"
-        : height > 0.9
-          ? "Move slightly farther away"
-          : Math.abs(x - 0.5) > 0.17 || Math.abs(y - 0.53) > 0.19
-            ? "Center your face in the guide"
-            : yaw > 0.14 ||
-                Math.abs(dy / width) > 0.24 ||
-                pitch < 0.43 ||
-                pitch > 0.74
-              ? "Look straight at the camera"
-              : illumination.reason ||
-                (this.motion > 0.16
-                  ? "Keep your head still"
-                  : frame.z.filter(Boolean).length < 2
-                    ? "Uncover your cheeks and forehead"
-                    : "");
+    Object.assign(
+      frame,
+      assessFace(
+        x,
+        y,
+        height,
+        yaw,
+        dy / width,
+        pitch,
+        illumination.reason,
+        this.motion,
+        frame.z.filter(Boolean).length,
+      ),
+    );
     // A single tracked face and usable skin geometry are required on both
     // sides of a short movement or lighting event.
     if (

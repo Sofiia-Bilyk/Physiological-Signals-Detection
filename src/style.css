@@ -332,7 +332,18 @@ small {
   gap: 12px;
 }
 .diagnostics strong {
-  white-space: nowrap;
+  text-align: right;
+}
+.diagnostics a {
+  color: var(--accent);
+  text-decoration: underline;
+}
+.dialog input[type="file"] {
+  max-width: 100%;
+}
+.dialog > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .track {
   height: 5px;
